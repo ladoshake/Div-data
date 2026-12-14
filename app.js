@@ -5,11 +5,33 @@
 
 const STORE_KEY = 'dividend-stats-records-v1';
 const KEY_KEY = 'dividend-stats-keywords-v1';
+const SORT_KEY = 'dividend-stats-sort-v1';
 const DEFAULT_KEYWORDS = ['股息', '红利', '分红', '派息', '派现', '除息', '现金分红', '股息红利', 'dividend', 'cash dividend'];
+const SORT_FIELDS = ['date', 'name', 'code', 'broker', 'amount', 'source'];
+const DEFAULT_SORT = { field: 'date', dir: 'desc' };
+const SRC_LABEL = { excel: 'Excel', ai: 'AI 识别', manual: '手动' };
+
+// 常见券商名：Excel/截图里没有独立券商列时，从摘要、文件名中兜底推断
+const BROKER_NAMES = [
+  '华泰证券', '中信证券', '国泰君安', '国泰海通', '招商证券', '广发证券', '中国银河', '银河证券',
+  '国信证券', '中信建投', '申万宏源', '海通证券', '中金财富', '中金公司', '东方财富', '东方证券',
+  '兴业证券', '光大证券', '平安证券', '方正证券', '长江证券', '浙商证券', '国金证券', '东吴证券',
+  '中泰证券', '华西证券', '东北证券', '财通证券', '国元证券', '华安证券', '山西证券', '西部证券',
+  '南京证券', '中原证券', '湘财证券', '国盛证券', '开源证券', '民生证券', '华福证券', '华鑫证券',
+  '富途证券', '老虎证券', '盈透证券', '华盛证券', '雪盈证券', '中银国际', '招商永隆', '汇丰银行',
+];
+
+function loadSort() {
+  const s = load(SORT_KEY, null);
+  return s && SORT_FIELDS.includes(s.field) && (s.dir === 'asc' || s.dir === 'desc')
+    ? { field: s.field, dir: s.dir }
+    : { ...DEFAULT_SORT };
+}
 
 const state = {
   records: load(STORE_KEY, []),
   keywords: load(KEY_KEY, DEFAULT_KEYWORDS),
+  sort: loadSort(),
   view: 'year',
   selectedYear: null,
   chart: null,
@@ -23,6 +45,7 @@ function load(key, fallback) {
 function save() {
   localStorage.setItem(STORE_KEY, JSON.stringify(state.records));
   localStorage.setItem(KEY_KEY, JSON.stringify(state.keywords));
+  localStorage.setItem(SORT_KEY, JSON.stringify(state.sort));
 }
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 function pad(n) { return String(n).padStart(2, '0'); }
@@ -85,21 +108,36 @@ function isNegativeAmountCell(v) {
 }
 
 /* ---------------- Excel / CSV 解析 ---------------- */
+// 顺序有讲究：broker/code 先于 name，避免「证券公司」「证券代码」被宽泛的 name 提示词抢占
 const HINTS = {
   date: ['日期', '时间', '交易日', '成交日', 'date', 'time'],
   amount: ['金额', '收入', '发生额', '入账', 'amount', 'income', '金额(元)', '收入金额'],
-  name: ['名称', '摘要', '说明', '备注', '项目', '证券', '股票', 'name', 'desc', 'memo', 'remark'],
+  broker: ['券商', '证券公司', '经纪商', '营业部', '开户券商', 'broker', 'brokerage'],
   code: ['代码', '证券代码', '股票代码', 'code', 'symbol'],
+  name: ['名称', '摘要', '说明', '备注', '项目', '证券', '股票', 'name', 'desc', 'memo', 'remark'],
 };
 function detectHeader(row) {
   const cells = row.map(c => String(c ?? '').trim().toLowerCase());
   const map = {};
+  const used = new Set();
   let score = 0;
   for (const [key, hints] of Object.entries(HINTS)) {
-    const idx = cells.findIndex(c => hints.some(h => c.includes(h)));
-    if (idx >= 0) { map[key] = idx; score++; }
+    const idx = cells.findIndex((c, i) => !used.has(i) && hints.some(h => c.includes(h)));
+    if (idx >= 0) { map[key] = idx; used.add(idx); score++; }
   }
   return score >= 2 ? map : null;
+}
+function guessBroker(text) {
+  const s = String(text ?? '');
+  return BROKER_NAMES.find(n => s.includes(n)) || '';
+}
+// 无表头 / 名称列为空时的兜底：从行文本里挑一段像证券名称的词
+// （原实现引用了未定义的 cleanName，会在这类表格上抛 ReferenceError）
+function cleanName(text) {
+  const words = String(text ?? '').match(/[\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z·]{1,19}/g) || [];
+  const skip = /^(股息|红利|分红|派息|派现|现金|收入|入账|发生额|金额|日期|合计|非)/;
+  const hit = words.find(w => !skip.test(w) && !state.keywords.some(k => w.toLowerCase() === String(k).toLowerCase()));
+  return hit ? hit.slice(0, 60) : '';
 }
 function findDateInRow(row) {
   for (const c of row) { const d = parseDate(c); if (d) return d; }
@@ -120,7 +158,7 @@ function findAmountInRow(row, map) {
   });
   return cands.length ? Math.max(...cands) : null;
 }
-function rowToRecord(row, map) {
+function rowToRecord(row, map, fileName) {
   const text = row.map(c => String(c ?? '')).join(' ');
   if (!isDividendText(text)) return null;
   const date = (map && map.date != null ? parseDate(row[map.date]) : null) || findDateInRow(row);
@@ -131,7 +169,13 @@ function rowToRecord(row, map) {
   if (!amount || amount <= 0) return null;
   const name = (map && map.name != null ? String(row[map.name] ?? '').trim() : '') || cleanName(text) || '股息收入';
   const code = map && map.code != null ? String(row[map.code] ?? '').trim() : '';
-  return { id: uid(), date, name: name.slice(0, 60), code, amount: Math.round(amount * 100) / 100, source: 'excel', raw: text.slice(0, 200) };
+  const broker = (map && map.broker != null ? String(row[map.broker] ?? '').trim() : '')
+    || guessBroker(text) || guessBroker(fileName);
+  return {
+    id: uid(), date, name: name.slice(0, 60), code,
+    broker: broker.slice(0, 40),
+    amount: Math.round(amount * 100) / 100, source: 'excel', raw: text.slice(0, 200),
+  };
 }
 function parseWorkbook(data, fileName) {
   const wb = XLSX.read(data, { type: 'array', cellDates: true });
@@ -141,7 +185,7 @@ function parseWorkbook(data, fileName) {
     let map = null;
     rows.forEach((row, idx) => {
       if (!map) { const h = detectHeader(row); if (h) { map = h; return; } }
-      const rec = rowToRecord(row, map);
+      const rec = rowToRecord(row, map, `${fileName || ''} ${sheet}`);
       if (rec) found.push(rec);
     });
   });
@@ -172,11 +216,11 @@ function buildVisionPrompt() {
 第一步：在 lines 数组里按顺序列出截图每一行的原文（字符串即可，含需要忽略的行），用于逐行核对。
 第二步：只把「股息、红利、分红、派息、派现」类现金收入行放进 records，忽略消费、转账、买入、卖出等非股息交易，也忽略股息税扣减。
 
-records 每条输出：date（YYYY-MM-DD，按截图真实年份，跨年份记录也要保留）、name（股票名称或摘要）、code（股票代码，没有就留空字符串）、amount（到账金额，纯数字，单位元，取正数）。
+records 每条输出：date（YYYY-MM-DD，按截图真实年份，跨年份记录也要保留）、name（股票名称或摘要）、code（股票代码，没有就留空字符串）、broker（券商 / APP / 交易账户所属机构，例如「华泰证券」「富途证券」；截图里没出现就留空字符串，不要编造）、amount（到账金额，纯数字，单位元，取正数）。
 若原图只有月日、没有年份，年份用 ${inferYear()}；若某条记录无法确定金额，跳过它。
 
 严格只输出一个 JSON 对象，不要任何解释文字、不要 Markdown 代码块：
-{"lines":["第一行原文","第二行原文"],"records":[{"date":"2026-04-15","name":"贵州茅台","code":"600519","amount":1880.00}]}
+{"lines":["第一行原文","第二行原文"],"records":[{"date":"2026-04-15","name":"贵州茅台","code":"600519","broker":"华泰证券","amount":1880.00}]}
 如果图中没有任何股息记录，返回 {"lines":[...],"records":[]}。`;
 }
 // 豆包返回 {"records":[...]}；智谱可能返回裸数组 [...]，且可能包在 ```json 代码块里
@@ -242,8 +286,9 @@ function aiItemsToRecords(items) {
     if (!date || !amount || amount <= 0) return;
     const name = String(it.name || '股息收入').trim().slice(0, 60);
     const code = String(it.code || '').trim();
+    const broker = (String(it.broker || '').trim() || guessBroker(`${it.name || ''} ${it.broker || ''}`)).slice(0, 40);
     out.push({
-      id: uid(), date, name, code,
+      id: uid(), date, name, code, broker,
       amount: Math.round(amount * 100) / 100,
       source: 'ai', raw: `AI: ${name} ${amount}`,
     });
@@ -370,6 +415,33 @@ function renderYears() {
   sel.value = state.selectedYear;
   sel.hidden = state.view !== 'month';
 }
+/* ---------------- 柱顶金额标签 ---------------- */
+// 不引入额外插件依赖：用 Chart.js 4 的自定义 plugin 直接绘制
+function compactMoney(v) {
+  const n = Number(v) || 0;
+  if (n >= 10000) return '¥' + (n / 10000).toFixed(1).replace(/\.0$/, '') + '万';
+  return '¥' + n.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+}
+const barValueLabelsPlugin = {
+  id: 'barValueLabels',
+  afterDatasetsDraw(chart) {
+    const meta = chart.getDatasetMeta(0);
+    if (!meta || !meta.data || !meta.data.length) return;
+    const ctx = chart.ctx;
+    const values = chart.data.datasets[0].data;
+    ctx.save();
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = '#c94045';
+    meta.data.forEach((bar, i) => {
+      const v = Number(values[i]) || 0;
+      if (v <= 0) return; // 零值月份不绘制，避免 12 个月全是 ¥0 的噪音
+      ctx.fillText(compactMoney(v), bar.x, bar.y - 6);
+    });
+    ctx.restore();
+  },
+};
 function renderChart() {
   const { labels, values } = getChartData();
   document.getElementById('chartSubtitle').textContent = state.view === 'year'
@@ -387,6 +459,7 @@ function renderChart() {
   };
   const options = {
     responsive: true, maintainAspectRatio: false,
+    layout: { padding: { top: 22 } }, // 给柱顶金额留出绘制空间
     plugins: {
       legend: { display: false },
       tooltip: { callbacks: { label: c => ' 股息 ' + money(c.parsed.y) } },
@@ -395,6 +468,7 @@ function renderChart() {
       x: { grid: { display: false }, ticks: { color: '#6b7280', font: { size: 12 } } },
       y: {
         beginAtZero: true,
+        grace: '12%', // 最高柱不顶到画布上沿，金额标签落在绘图区内
         grid: { color: 'rgba(0,0,0,.055)' },
         ticks: { color: '#9aa0aa', font: { size: 11 }, callback: v => '¥' + (v >= 10000 ? (v / 10000).toFixed(1) + '万' : v) },
       },
@@ -405,23 +479,67 @@ function renderChart() {
     state.chart.data.datasets[0].data = values;
     state.chart.update();
   } else {
-    state.chart = new Chart(ctx, { type: 'bar', data: { labels, datasets: [dataset] }, options });
+    state.chart = new Chart(ctx, { type: 'bar', data: { labels, datasets: [dataset] }, options, plugins: [barValueLabelsPlugin] });
   }
+}
+/* ---------------- 明细表排序 ---------------- */
+// 只排序「视图」，不改 state.records 的底层顺序：导入 / 编辑后仍按当前排序展示
+function sortValue(rec, field) {
+  if (field === 'amount') return Number(rec.amount) || 0;
+  if (field === 'source') return SRC_LABEL[rec.source] || '手动';
+  return String(rec[field] ?? '').trim();
+}
+function sortedRecords() {
+  const { field, dir } = state.sort;
+  const mul = dir === 'asc' ? 1 : -1;
+  return state.records
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => {
+      const av = sortValue(a.r, field), bv = sortValue(b.r, field);
+      const aEmpty = field !== 'amount' && av === '';
+      const bEmpty = field !== 'amount' && bv === '';
+      if (aEmpty !== bEmpty) return aEmpty ? 1 : -1; // 空值恒排末尾，不随升降序翻转
+      let cmp;
+      if (field === 'amount') cmp = av - bv;
+      else cmp = String(av).localeCompare(String(bv), 'zh-CN', { numeric: true });
+      return cmp ? cmp * mul : a.i - b.i; // 同值保持原有顺序，避免行跳动
+    })
+    .map(x => x.r);
+}
+function setSort(field) {
+  if (!SORT_FIELDS.includes(field)) return;
+  if (state.sort.field === field) {
+    state.sort = { field, dir: state.sort.dir === 'asc' ? 'desc' : 'asc' };
+  } else {
+    // 日期 / 金额默认从大到小，文本列默认从小到大
+    state.sort = { field, dir: (field === 'date' || field === 'amount') ? 'desc' : 'asc' };
+  }
+  save(); renderTable();
+}
+function renderSortIndicators() {
+  document.querySelectorAll('#recordHead th[data-sort]').forEach(th => {
+    const active = state.sort.field === th.dataset.sort;
+    th.classList.toggle('sort-active', active);
+    th.setAttribute('aria-sort', active ? (state.sort.dir === 'asc' ? 'ascending' : 'descending') : 'none');
+    // 全表统一使用单个 ▲ / ▼，不出现双箭头混用
+    th.querySelector('.sort-arrow').textContent = active && state.sort.dir === 'desc' ? '▼' : '▲';
+  });
 }
 function renderTable() {
   const body = document.getElementById('recordBody');
   const empty = document.getElementById('emptyState');
   empty.style.display = state.records.length ? 'none' : 'block';
-  const srcLabel = { excel: 'Excel', ai: 'AI 识别', manual: '手动' };
-  body.innerHTML = state.records.map(r => `
+  body.innerHTML = sortedRecords().map(r => `
     <tr data-id="${esc(r.id)}">
       <td><input class="cell-input" data-field="date" type="date" value="${esc(r.date)}" /></td>
       <td><input class="cell-input" data-field="name" value="${esc(r.name)}" /></td>
       <td><input class="cell-input" data-field="code" value="${esc(r.code)}" /></td>
+      <td><input class="cell-input" data-field="broker" value="${esc(r.broker ?? '')}" placeholder="—" /></td>
       <td><input class="cell-input amount-input amount-cell" data-field="amount" type="number" step="0.01" value="${esc(r.amount)}" /></td>
-      <td><span class="source-tag">${srcLabel[r.source] || '手动'}</span></td>
+      <td><span class="source-tag">${SRC_LABEL[r.source] || '手动'}</span></td>
       <td><button class="del-btn" title="删除" type="button">✕</button></td>
     </tr>`).join('');
+  renderSortIndicators();
 }
 function render() { renderSummary(); renderYears(); renderChart(); renderTable(); }
 
@@ -465,6 +583,11 @@ document.addEventListener('DOMContentLoaded', () => {
     state.selectedYear = e.target.value; renderChart();
   });
 
+  document.getElementById('recordHead').addEventListener('click', e => {
+    const th = e.target.closest('th[data-sort]');
+    if (th) setSort(th.dataset.sort);
+  });
+
   const body = document.getElementById('recordBody');
   body.addEventListener('change', e => {
     const input = e.target.closest('input[data-field]');
@@ -478,6 +601,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (field === 'date' && !value) value = rec.date;
     rec[field] = field === 'amount' ? Math.round(value * 100) / 100 : value;
     save(); renderSummary(); renderYears(); renderChart();
+    // 编辑的正是当前排序列时，重排以保证顺序与列值一致
+    if (state.sort.field === field) renderTable();
   });
   body.addEventListener('click', e => {
     const btn = e.target.closest('.del-btn');
@@ -488,7 +613,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   document.getElementById('addBtn').addEventListener('click', () => {
-    const rec = { id: uid(), date: new Date().toISOString().slice(0, 10), name: '股息收入', code: '', amount: 0, source: 'manual', raw: '' };
+    const rec = { id: uid(), date: new Date().toISOString().slice(0, 10), name: '股息收入', code: '', broker: '', amount: 0, source: 'manual', raw: '' };
     state.records.unshift(rec); save(); render();
     const first = document.querySelector(`tr[data-id="${rec.id}"] input[data-field="name"]`);
     if (first) { first.focus(); first.select(); }
@@ -496,8 +621,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.getElementById('exportBtn').addEventListener('click', () => {
     if (!state.records.length) { toast('暂无数据可导出'); return; }
-    const rows = [['日期', '名称/摘要', '代码', '金额(元)', '来源'],
-      ...state.records.map(r => [r.date, r.name, r.code, r.amount, r.source])];
+    const rows = [['日期', '名称/摘要', '代码', '券商', '金额(元)', '来源'],
+      ...state.records.map(r => [r.date, r.name, r.code, r.broker || '', r.amount, SRC_LABEL[r.source] || '手动'])];
     const csv = '\uFEFF' + rows.map(row => row.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
     const a = document.createElement('a'); a.href = url; a.download = '股息收益明细.csv'; a.click();
@@ -512,6 +637,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.getElementById('sampleBtn').addEventListener('click', () => {
     const y = new Date().getFullYear();
+    const brokers = ['华泰证券', '中信证券', '国泰君安', '招商证券', '东方财富', '富途证券'];
     const s = [
       [y, 1, '贵州茅台', '600519', 2380.5], [y, 2, '中国神华', '601088', 1560],
       [y, 3, '工商银行', '601398', 892.4], [y, 3, '长江电力', '600900', 1245.6],
@@ -520,8 +646,9 @@ document.addEventListener('DOMContentLoaded', () => {
       [y - 2, 8, '中国平安', '601318', 1340.7], [y - 2, 9, '伊利股份', '600887', 560.9],
       [y - 2, 10, '双汇发展', '000895', 420.5], [y - 2, 11, '大秦铁路', '601006', 780],
     ];
-    const recs = s.map(([yy, mm, name, code, amount]) => ({
-      id: uid(), date: `${yy}-${pad(mm)}-15`, name, code, amount, source: 'manual', raw: '示例数据',
+    const recs = s.map(([yy, mm, name, code, amount], i) => ({
+      id: uid(), date: `${yy}-${pad(mm)}-15`, name, code,
+      broker: brokers[i % brokers.length], amount, source: 'manual', raw: '示例数据',
     }));
     addRecords(recs, '示例数据');
   });
