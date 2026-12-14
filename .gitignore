@@ -1,0 +1,7 @@
+# 本地 AI 配置（含密钥，禁止提交）
+config.js
+
+# 系统与依赖
+.DS_Store
+node_modules/
+*.log
