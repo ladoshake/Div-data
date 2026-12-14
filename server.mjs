@@ -2,11 +2,9 @@
 /**
  * 股息收益统计工具 — 本地服务（静态托管 + AI 识别代理）
  *
- * 作用：AI 模型网关（integration.coze.cn）不允许浏览器跨域直连，
- *       FOOLI 是在 Next.js 服务端调用的；本脚本用同样的方式做一层本地代理。
- *
+ * AI 网关不允许浏览器跨域直连，因此由服务端按「豆包主 → 智谱备」调用。
  * 启动：node server.mjs   → 打开 http://127.0.0.1:8788
- * 配置读取 config.js 里的 window.AI_CONFIG，无需重复填写。
+ * 配置：config.js（本地）/ AI_API_KEY、ZHIPU_API_KEY（环境变量）
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -15,7 +13,8 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const { getAiConfig } = require('./ai-config.cjs');
+const { recognize } = require('./ai-recognize.cjs');
+const statusHandler = require('./api/ai/status.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8788);
@@ -29,6 +28,8 @@ const MIME = {
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.json': 'application/json; charset=utf-8',
 };
+// 含密钥的服务端文件绝不通过静态服务暴露
+const BLOCKED = /^\/(config\.js|ai-config\.cjs|ai-recognize\.cjs|api\/|vercel\.json)/;
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -38,58 +39,39 @@ function readBody(req) {
     req.on('error', reject);
   });
 }
+function sendJson(res, code, data) {
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
 
 const server = http.createServer(async (req, res) => {
   const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
 
-  // ---- AI 识别代理 ----
+  // ---- 只读配置自检 ----
+  if (req.method === 'GET' && urlPath === '/api/ai/status') {
+    statusHandler({ method: 'GET' }, { setHeader() {}, end(body) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(body); } });
+    return;
+  }
+
+  // ---- AI 识别代理（豆包主 → 智谱备）----
   if (req.method === 'POST' && urlPath === '/api/ai/recognize') {
     try {
       const { imageData, prompt } = JSON.parse(await readBody(req));
-      const cfg = getAiConfig();
-      if (!imageData) throw new Error('缺少图片数据');
-      if (!cfg.apiKey || !cfg.baseUrl || !cfg.model || cfg.apiKey === 'YOUR_API_KEY_HERE') {
-        throw new Error('服务端未配置 AI 识别：请填写 config.js 或设置 AI_BASE_URL / AI_API_KEY / AI_MODEL 环境变量');
-      }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), cfg.timeout || 120000);
-      let upstream;
-      try {
-        upstream = await fetch(`${String(cfg.baseUrl).replace(/\/+$/, '')}/chat/completions`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
-          body: JSON.stringify({
-            model: cfg.model,
-            temperature: 0,
-            messages: [{
-              role: 'user',
-              content: [
-                { type: 'text', text: prompt },
-                { type: 'image_url', image_url: { url: imageData, detail: 'high' } },
-              ],
-            }],
-          }),
-          signal: controller.signal,
-        });
-      } finally { clearTimeout(timer); }
-      const body = await upstream.text();
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ status: upstream.status, body }));
+      if (!imageData) { sendJson(res, 400, { error: '缺少图片数据' }); return; }
+      const result = await recognize({ imageData, prompt });
+      sendJson(res, 200, result);
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: err?.name === 'AbortError' ? '识别超时' : (err?.message || String(err)) }));
+      const msg = err && err.name === 'AbortError' ? '识别超时' : ((err && err.message) || String(err));
+      sendJson(res, /缺少图片数据/.test(msg) ? 400 : 500, { error: msg });
     }
     return;
   }
 
   // ---- 静态文件 ----
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end('Method Not Allowed'); return; }
-  let filePath = path.join(__dirname, urlPath === '/' ? 'index.html' : urlPath);
+  if (BLOCKED.test(urlPath)) { res.writeHead(403); res.end('Forbidden'); return; }
+  const filePath = path.join(__dirname, urlPath === '/' ? 'index.html' : urlPath);
   if (!filePath.startsWith(__dirname)) { res.writeHead(403); res.end('Forbidden'); return; }
-  // 未创建 config.js 时用模板兜底，避免前端 404 报错
-  if (urlPath === '/config.js' && !fs.existsSync(filePath)) {
-    filePath = path.join(__dirname, 'config.example.js');
-  }
   fs.stat(filePath, (err, st) => {
     if (err || !st.isFile()) { res.writeHead(404); res.end('Not Found'); return; }
     res.writeHead(200, { 'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream' });

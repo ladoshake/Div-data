@@ -166,31 +166,41 @@ function splitDataUrl(dataUrl) {
   return i >= 0 ? dataUrl.slice(i + 1) : dataUrl;
 }
 function buildVisionPrompt() {
-  return `你是一名财务数据识别助手。请仔细查看这张资金流水/交易记录截图，提取其中所有的「股息、红利、分红、派息」类现金收入记录。
+  // lines 字段要求模型先逐行转录原文，实测能避免智谱漏掉截图底部 / 跨年份的记录
+  return `你是一名财务数据识别助手。请从上到下逐行扫描这张资金流水/交易记录截图，不要遗漏任何一行（包括最底部一行、不同年份的行）。
 
-要求：
-1. 只提取股息/分红/派息相关的【收入】记录，忽略消费、转账、买入等非股息交易，也忽略股息税扣减。
-2. 每条记录输出：date（日期，格式 YYYY-MM-DD）、name（股票名称或摘要）、code（股票代码，没有就留空字符串）、amount（到账金额，纯数字，单位元，取正数）。
-3. 若原图只有月日、没有年份，年份用 ${inferYear()}。
-4. 若某条记录无法确定金额，请跳过它。
-5. 严格只返回 JSON，不要任何解释文字、不要 Markdown 代码块，格式如下：
-{"records":[{"date":"2026-04-15","name":"贵州茅台","code":"600519","amount":1880.00}]}
-6. 如果图中没有任何股息记录，返回 {"records":[]}。`;
+第一步：在 lines 数组里按顺序列出截图每一行的原文（字符串即可，含需要忽略的行），用于逐行核对。
+第二步：只把「股息、红利、分红、派息、派现」类现金收入行放进 records，忽略消费、转账、买入、卖出等非股息交易，也忽略股息税扣减。
+
+records 每条输出：date（YYYY-MM-DD，按截图真实年份，跨年份记录也要保留）、name（股票名称或摘要）、code（股票代码，没有就留空字符串）、amount（到账金额，纯数字，单位元，取正数）。
+若原图只有月日、没有年份，年份用 ${inferYear()}；若某条记录无法确定金额，跳过它。
+
+严格只输出一个 JSON 对象，不要任何解释文字、不要 Markdown 代码块：
+{"lines":["第一行原文","第二行原文"],"records":[{"date":"2026-04-15","name":"贵州茅台","code":"600519","amount":1880.00}]}
+如果图中没有任何股息记录，返回 {"lines":[...],"records":[]}。`;
 }
-function extractJsonObject(text) {
-  if (!text) return null;
+// 豆包返回 {"records":[...]}；智谱可能返回裸数组 [...]，且可能包在 ```json 代码块里
+function extractRecords(text) {
+  if (!text) return [];
   let s = String(text).trim()
     .replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-  const start = s.indexOf('{');
-  const end = s.lastIndexOf('}');
-  if (start >= 0 && end > start) s = s.slice(start, end + 1);
-  try { return JSON.parse(s); }
-  catch {
-    // 退而求其次：抽取第一个 records 数组
-    const m = s.match(/"records"\s*:\s*(\[[\s\S]*\])/);
-    if (m) { try { return { records: JSON.parse(m[1]) }; } catch { /* ignore */ } }
+  const tryParse = v => {
+    try {
+      const j = JSON.parse(v);
+      if (Array.isArray(j)) return j;
+      if (j && Array.isArray(j.records)) return j.records;
+    } catch { /* ignore */ }
     return null;
-  }
+  };
+  let r = tryParse(s);
+  if (r) return r;
+  const os = s.indexOf('{'), oe = s.lastIndexOf('}');
+  const as = s.indexOf('['), ae = s.lastIndexOf(']');
+  if (os >= 0 && oe > os) { r = tryParse(s.slice(os, oe + 1)); if (r) return r; }
+  if (as >= 0 && ae > as) { r = tryParse(s.slice(as, ae + 1)); if (r) return r; }
+  const m = s.match(/"records"\s*:\s*(\[[\s\S]*\])/);
+  if (m) { r = tryParse(m[1]); if (r) return r; }
+  return [];
 }
 // 兼容两种响应：普通 JSON（choices[0].message.content）与 SSE 流（data: {...} 分片）
 function parseModelResponse(rawText) {
@@ -250,84 +260,44 @@ async function recognizeImage(file) {
     label.textContent = text;
   };
   const done = () => setTimeout(() => { wrap.hidden = true; fill.style.width = '0%'; }, 400);
-  const cfg = window.AI_CONFIG || {};
-  const key = String(cfg.apiKey || '').trim();
-  const baseUrl = String(cfg.baseUrl || '').trim().replace(/\/+$/, '');
-  const model = String(cfg.model || '').trim();
-  // 密钥在 Vercel 上只存在于服务端环境变量，浏览器端没有 config.js 也应先走同源接口。
+  // 密钥只在服务端；前端只请求同源 /api/ai/recognize，由服务端完成豆包主 → 智谱备降级
   try {
-    setProgress(0.15, '正在读取图片…');
+    setProgress(0.12, '正在读取图片…');
     const dataUrl = await fileToDataUrl(file);
-    setProgress(0.4, `AI 识别中（${model || '服务端模型'}）…`);
+    setProgress(0.35, 'AI 识别中（豆包主 / 智谱备）…');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), cfg.timeout || 120000);
+    const timer = setTimeout(() => controller.abort(), 90000);
     const prompt = buildVisionPrompt();
     let rawText = '';
+    let providerLabel = 'AI 识别';
     let upstreamError = '';
-    let viaProxy = false;
     try {
-      // 优先同源服务端接口：本地 server.mjs 与 Vercel Serverless 均提供，密钥不下发浏览器
-      try {
-        const pr = await fetch('/api/ai/recognize', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ imageData: dataUrl, prompt }),
-          signal: controller.signal,
-        });
-        const ct = pr.headers.get('content-type') || '';
-        if (ct.includes('application/json')) {
-          const j = await pr.json();
-          if (j.error) upstreamError = j.error;
-          else if (typeof j.body === 'string') { rawText = j.body; viaProxy = true; }
-          else upstreamError = '识别接口返回数据异常';
-        } else if (pr.ok) {
-          rawText = await pr.text();
-          viaProxy = true;
-        } else {
-          upstreamError = `识别接口返回 ${pr.status}`;
-        }
-      } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        // 同源接口不可用（例如纯静态服务器打开）→ 回退直连
-      }
-      if (!viaProxy && !upstreamError) {
-        if (!key || key === 'YOUR_API_KEY_HERE' || !baseUrl || !model) {
-          upstreamError = '服务端未配置 AI 识别：本地请在 config.js 填写 baseUrl / apiKey / model；Vercel 请在环境变量设置 AI_BASE_URL / AI_API_KEY / AI_MODEL';
-        } else {
-        // 直连 OpenAI 兼容接口（要求目标服务允许跨域）
-        const resp = await fetch(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
-          body: JSON.stringify({
-            model,
-            temperature: 0,
-            messages: [{
-              role: 'user',
-              content: [
-                { type: 'text', text: prompt },
-                { type: 'image_url', image_url: { url: dataUrl, detail: 'high' } },
-              ],
-            }],
-          }),
-          signal: controller.signal,
-        });
-          rawText = await resp.text();
-          if (!resp.ok) {
-            let detail = '';
-            try { const j = JSON.parse(rawText); detail = j?.error?.message || j?.message || ''; } catch { /* ignore */ }
-            upstreamError = `接口返回 ${resp.status}${detail ? '：' + detail : ''}`;
-          }
-        }
+      const pr = await fetch('/api/ai/recognize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageData: dataUrl, prompt }),
+        signal: controller.signal,
+      });
+      const text = await pr.text();
+      let j = null;
+      try { j = JSON.parse(text); } catch { /* ignore */ }
+      if (j && j.error) upstreamError = j.error;
+      else if (j && typeof j.body === 'string') {
+        rawText = j.body;
+        providerLabel = j.label || (j.provider === 'zhipu' ? '智谱（备）' : '豆包（主）');
+      } else if (!pr.ok) {
+        upstreamError = `识别接口返回 ${pr.status}${text ? '：' + text.slice(0, 120) : ''}`;
+      } else {
+        upstreamError = '识别接口返回数据异常';
       }
     } finally { clearTimeout(timer); }
     if (upstreamError) throw new Error(upstreamError);
     setProgress(0.85, '解析识别结果…');
     const { content, error } = parseModelResponse(rawText);
     if (error) throw new Error(error);
-    const parsed = extractJsonObject(content);
-    const recs = aiItemsToRecords(parsed?.records);
+    const recs = aiItemsToRecords(extractRecords(content));
     setProgress(1, '识别完成');
-    addRecords(recs, 'AI 识别');
+    addRecords(recs, providerLabel);
     if (!recs.length) toast('AI 识别完成，但未发现股息记录；可检查图片或手动添加');
   } catch (err) {
     console.error(err);

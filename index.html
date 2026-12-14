@@ -118,20 +118,13 @@
       </section>
     </main>
 
-    <footer>数据保存在本地浏览器；截图识别时图片会发送至 config.js 配置的 AI 接口，其余操作均在本地完成。</footer>
+    <footer>数据保存在本地浏览器；截图识别时图片由服务端按「豆包主 / 智谱备」转发至模型接口，密钥不下发浏览器。</footer>
   </div>
 
   <div class="toast" id="toast" role="status"></div>
 
   <script src="vendor/xlsx.full.min.js"></script>
   <script src="vendor/chart.umd.min.js"></script>
-  <script>
-    // 线上由同源 /api/ai/recognize 在服务端读取密钥；浏览器端只需本地直连兜底时加载 config.js
-    window.AI_CONFIG = { baseUrl: '', apiKey: '', model: '', timeout: 120000 };
-    if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') {
-      document.write('<script src="config.js"><\/script>');
-    }
-  </script>
   <script src="app.js"></script>
 </body>
 </html>
