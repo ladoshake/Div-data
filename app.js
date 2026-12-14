@@ -254,15 +254,11 @@ async function recognizeImage(file) {
   const key = String(cfg.apiKey || '').trim();
   const baseUrl = String(cfg.baseUrl || '').trim().replace(/\/+$/, '');
   const model = String(cfg.model || '').trim();
-  if (!key || key === 'YOUR_API_KEY_HERE' || !baseUrl || !model) {
-    done();
-    toast('请先在 config.js 中填写 baseUrl / apiKey / model');
-    return;
-  }
+  // 密钥在 Vercel 上只存在于服务端环境变量，浏览器端没有 config.js 也应先走同源接口。
   try {
     setProgress(0.15, '正在读取图片…');
     const dataUrl = await fileToDataUrl(file);
-    setProgress(0.4, `AI 识别中（${model}）…`);
+    setProgress(0.4, `AI 识别中（${model || '服务端模型'}）…`);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), cfg.timeout || 120000);
     const prompt = buildVisionPrompt();
@@ -270,7 +266,7 @@ async function recognizeImage(file) {
     let upstreamError = '';
     let viaProxy = false;
     try {
-      // 优先走本地代理（server.mjs）：与 FOOLI 的 Next.js 服务端调用方式一致，可绕开浏览器跨域限制
+      // 优先同源服务端接口：本地 server.mjs 与 Vercel Serverless 均提供，密钥不下发浏览器
       try {
         const pr = await fetch('/api/ai/recognize', {
           method: 'POST',
@@ -283,12 +279,21 @@ async function recognizeImage(file) {
           const j = await pr.json();
           if (j.error) upstreamError = j.error;
           else if (typeof j.body === 'string') { rawText = j.body; viaProxy = true; }
+          else upstreamError = '识别接口返回数据异常';
+        } else if (pr.ok) {
+          rawText = await pr.text();
+          viaProxy = true;
+        } else {
+          upstreamError = `识别接口返回 ${pr.status}`;
         }
       } catch (e) {
         if (e && e.name === 'AbortError') throw e;
-        // 本地代理不可用（例如用静态服务器打开）→ 尝试直连
+        // 同源接口不可用（例如纯静态服务器打开）→ 回退直连
       }
       if (!viaProxy && !upstreamError) {
+        if (!key || key === 'YOUR_API_KEY_HERE' || !baseUrl || !model) {
+          upstreamError = '服务端未配置 AI 识别：本地请在 config.js 填写 baseUrl / apiKey / model；Vercel 请在环境变量设置 AI_BASE_URL / AI_API_KEY / AI_MODEL';
+        } else {
         // 直连 OpenAI 兼容接口（要求目标服务允许跨域）
         const resp = await fetch(`${baseUrl}/chat/completions`, {
           method: 'POST',
@@ -306,11 +311,12 @@ async function recognizeImage(file) {
           }),
           signal: controller.signal,
         });
-        rawText = await resp.text();
-        if (!resp.ok) {
-          let detail = '';
-          try { const j = JSON.parse(rawText); detail = j?.error?.message || j?.message || ''; } catch { /* ignore */ }
-          upstreamError = `接口返回 ${resp.status}${detail ? '：' + detail : ''}`;
+          rawText = await resp.text();
+          if (!resp.ok) {
+            let detail = '';
+            try { const j = JSON.parse(rawText); detail = j?.error?.message || j?.message || ''; } catch { /* ignore */ }
+            upstreamError = `接口返回 ${resp.status}${detail ? '：' + detail : ''}`;
+          }
         }
       }
     } finally { clearTimeout(timer); }
@@ -327,7 +333,7 @@ async function recognizeImage(file) {
     console.error(err);
     let msg = err?.name === 'AbortError' ? '识别超时，请稍后重试' : (err?.message || String(err));
     if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) {
-      msg = '无法连接模型接口（浏览器跨域限制）。请运行 node server.mjs 后访问 http://127.0.0.1:8788';
+      msg = '无法连接识别接口。本地请运行 node server.mjs 后访问 http://127.0.0.1:8788；线上请检查 /api/ai/recognize 是否部署成功';
     }
     toast('AI 识别失败：' + msg);
   } finally { done(); }

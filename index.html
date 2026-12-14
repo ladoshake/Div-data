@@ -126,10 +126,12 @@
   <script src="vendor/xlsx.full.min.js"></script>
   <script src="vendor/chart.umd.min.js"></script>
   <script>
-    // 未创建 config.js 时的空默认值，保证 Excel 导入与图表功能可用
+    // 线上由同源 /api/ai/recognize 在服务端读取密钥；浏览器端只需本地直连兜底时加载 config.js
     window.AI_CONFIG = { baseUrl: '', apiKey: '', model: '', timeout: 120000 };
+    if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') {
+      document.write('<script src="config.js"><\/script>');
+    }
   </script>
-  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -1,0 +1,7 @@
+{
+  "functions": {
+    "api/ai/recognize.js": {
+      "maxDuration": 60
+    }
+  }
+}

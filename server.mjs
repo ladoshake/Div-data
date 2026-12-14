@@ -11,8 +11,11 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { getAiConfig } = require('./ai-config.cjs');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8788);
@@ -27,17 +30,6 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
 };
 
-function resolveConfigFile() {
-  const real = path.join(__dirname, 'config.js');
-  if (fs.existsSync(real)) return real;
-  return path.join(__dirname, 'config.example.js'); // 未配置时退回模板（占位 Key，不会发起请求）
-}
-function loadConfig() {
-  const code = fs.readFileSync(resolveConfigFile(), 'utf8');
-  const sandbox = { window: {} };
-  vm.runInNewContext(code, sandbox);
-  return sandbox.window.AI_CONFIG || {};
-}
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -54,9 +46,11 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && urlPath === '/api/ai/recognize') {
     try {
       const { imageData, prompt } = JSON.parse(await readBody(req));
-      const cfg = loadConfig();
+      const cfg = getAiConfig();
       if (!imageData) throw new Error('缺少图片数据');
-      if (!cfg.apiKey || !cfg.baseUrl || !cfg.model) throw new Error('config.js 未配置完整');
+      if (!cfg.apiKey || !cfg.baseUrl || !cfg.model || cfg.apiKey === 'YOUR_API_KEY_HERE') {
+        throw new Error('服务端未配置 AI 识别：请填写 config.js 或设置 AI_BASE_URL / AI_API_KEY / AI_MODEL 环境变量');
+      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), cfg.timeout || 120000);
       let upstream;
